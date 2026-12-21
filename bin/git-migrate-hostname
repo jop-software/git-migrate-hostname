@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Usage: git migrate-hostname <new-hostname> [remote]
+# Example: git migrate-hostname ssh.bitbucket.org
+
+usage() {
+  echo "Usage: git migrate-hostname <new-hostname> [remote]"
+  echo
+  echo "Replaces the hostname of <remote> (default: origin) with <new-hostname>."
+  echo "The current hostname is taken from the remote's URL. All fetch and push"
+  echo "URLs using that hostname are updated; user, port and path are kept."
+  echo
+  echo "Example:"
+  echo "  git migrate-hostname ssh.bitbucket.org"
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  usage >&2
+  exit 1
+fi
+
+new_host="$1"
+remote="${2:-origin}"
+
+# Error when we are not in a git repository
+if ! git rev-parse --git-dir >/dev/null 2>&1; then
+  echo "Error: not inside a git repository." >&2
+  exit 1
+fi
+
+if ! git remote get-url "$remote" >/dev/null 2>&1; then
+  echo "Error: remote '$remote' does not exist." >&2
+  exit 1
+fi
+
+# Splits a URL into url_prefix, url_host and url_rest. Returns 1 if the URL
+# has no hostname (e.g. a local path). Supports these URL forms:
+#   scheme://[user@]host[:port]/path   (ssh://, https://, git://, ...)
+#   [user@]host:path                   (scp-like ssh syntax)
+split_url() {
+  local url="$1"
+
+  if [[ "$url" =~ ^([a-zA-Z][a-zA-Z0-9+.-]*://([^@/]*@)?)([^/:]+)(.*)$ ]]; then
+    url_prefix="${BASH_REMATCH[1]}"
+    url_host="${BASH_REMATCH[3]}"
+    url_rest="${BASH_REMATCH[4]}"
+  elif [[ "$url" =~ ^([^@/:]+@)?([^/:]+)(:.*)$ ]]; then
+    url_prefix="${BASH_REMATCH[1]}"
+    url_host="${BASH_REMATCH[2]}"
+    url_rest="${BASH_REMATCH[3]}"
+  else
+    return 1
+  fi
+}
+
+# Prints the URL with its hostname replaced, or nothing if the hostname
+# of the URL is not <old_host>.
+replace_host() {
+  if split_url "$1" && [[ "$url_host" == "$old_host" ]]; then
+    echo "${url_prefix}${new_host}${url_rest}"
+  fi
+}
+
+# The current hostname is the one of the remote's (first) fetch URL
+if ! split_url "$(git remote get-url "$remote")"; then
+  echo "Error: the URL of remote '$remote' has no hostname." >&2
+  exit 1
+fi
+old_host="$url_host"
+
+if [[ "$old_host" == "$new_host" ]]; then
+  echo "Nothing to do: remote '$remote' already uses hostname '$new_host'."
+  exit 0
+fi
+
+changed=0
+
+# Fetch URLs (a remote can have more than one)
+while IFS= read -r url; do
+  new_url="$(replace_host "$url")"
+  if [[ -n "$new_url" ]]; then
+    git remote set-url "$remote" "$new_url" "^$(printf '%s' "$url" | sed 's/[][\.*^$+?(){}|]/\\&/g')\$"
+    echo "fetch: $url -> $new_url"
+    changed=1
+  fi
+done < <(git config --get-all "remote.$remote.url")
+
+# Explicit push URLs, if configured
+while IFS= read -r url; do
+  new_url="$(replace_host "$url")"
+  if [[ -n "$new_url" ]]; then
+    git remote set-url --push "$remote" "$new_url" "^$(printf '%s' "$url" | sed 's/[][\.*^$+?(){}|]/\\&/g')\$"
+    echo "push:  $url -> $new_url"
+    changed=1
+  fi
+done < <(git config --get-all "remote.$remote.pushurl" || true)
+
+if [[ "$changed" -eq 0 ]]; then
+  echo "Nothing to do: no URL of remote '$remote' uses hostname '$old_host'."
+  exit 0
+fi
+
+echo "Successfully migrated remote '$remote' from '$old_host' to '$new_host'."
